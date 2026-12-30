@@ -4,8 +4,12 @@ from __future__ import absolute_import, division, print_function, unicode_litera
 from ..compat import as_text, binary_type, range_iter, text_type, utf16_length
 from ..errors import LiteExcelError, check
 from ..limits import Limits
+from ..styles import StylePool
+from ..drawings import Image, Picture
+from ..formulas import edit_references
 from .coordinates import Range, coordinate, parse_cell, positive
-from .values import Formula, display_value, field_text, kind, normalize
+from .layout import Dimensions, contains, overlaps, shifted_region, shifted_index
+from .values import Formula, display_value, field_text, kind, normalize, new_formula
 
 
 class Workbook(object):
@@ -22,6 +26,42 @@ class Workbook(object):
         self._source_format = None
         self._preserve = False
         self._dialect = {}
+        self.styles = StylePool()
+        self._date_system = 1900
+        self._package = None
+        self._names = []
+        self._structural_risks = set()
+        self._invalidate = False
+        self._book_dirty = False
+        self._ref_errors = 0
+
+    @property
+    def date_system(self):
+        return self._date_system
+
+    @date_system.setter
+    def date_system(self, value):
+        self._check_edit()
+        check(value in (1900, 1904), 'E_FORMAT', '日期系统应为 1900 或 1904。')
+        if self._date_system != value:
+            self._date_system = value
+            self._book_dirty = self._invalidate = True
+            for ws in self.sheets:
+                ws._dirty.add('dates')
+                ws._serials.clear()
+            self._changed(False)
+
+    @property
+    def defined_names(self):
+        return tuple(self._names)
+
+    @property
+    def media(self):
+        unique = {}
+        for ws in self.sheets:
+            for picture in ws.images:
+                unique[picture.data] = picture._image
+        return tuple(unique.values())
 
     @property
     def write_only(self):
@@ -73,7 +113,11 @@ class Workbook(object):
         self._check_edit()
         sheet = self._select(sheet)
         if self.active_id != sheet.id:
+            check(sheet._state == 'visible', 'E_FORMAT', '活动表必须可见。')
             self._active_id = sheet.id
+            self._book_dirty = True
+            for ws in self.sheets:
+                ws._dirty.add('active')
             self._changed(False)
 
     def __getitem__(self, title):
@@ -101,14 +145,23 @@ class Workbook(object):
 
     def create_sheet(self, title):
         self._check_edit()
-        ws = Worksheet(self, self._validated_title(title), len(self._sheets) + 1)
+        ws = Worksheet(self, self._validated_title(title), max(s.id for s in self.sheets) + 1)
         self._sheets.append(ws)
+        self._book_dirty = self._invalidate = True
         self._changed()
         return ws
 
-    def _check_references(self):
-        check(not any(ws._formulas for ws in self.sheets), 'E_UNSUPPORTED',
-              '当前版本无法安全更新公式引用，已取消结构编辑。')
+    def _apply_references(self, edits):
+        updates, names = edits
+        for ws, row, col, formula in updates:
+            if '#REF!' in formula.text and '#REF!' not in ws._rows[row][col].text:
+                self._ref_errors += 1
+            ws._rows[row][col] = formula
+            ws._dirty.add('values')
+            ws._edited.add((row, col))
+        self._book_dirty = True
+        self._invalidate = True
+        self._names = names
 
     def plan_save(self, target, **opts):
         from ..api import plan_save
@@ -124,8 +177,8 @@ class Workbook(object):
         if self.closed:
             return
         self._closed = True
-        resources = [self._source]
-        self._source = None
+        resources = [self._source, self._package]
+        self._source = self._package = None
         for ws in self._sheets:
             resources.append(ws._spool)
             ws._spool = ws._stream_rows = None
@@ -157,6 +210,99 @@ class Worksheet(object):
         self._height = self._count = self._formulas = 0
         self._stream_rows = self._spool = None
         self._stream_width = 0
+        self._state = 'visible'
+        self._styles = {}
+        self._serials = {}
+        self._merges = []
+        self._groups = []
+        self._arrays = []
+        self._explicit_formats = set()
+        self._pictures = []
+        self._dirty = set()
+        self._edited = set()
+        self._restyled = set()
+        self._shifts = []
+        self._styled_count = 0
+        self.row_dimensions = Dimensions(self, True)
+        self.column_dimensions = Dimensions(self, False)
+
+    def _touch(self, feature, structure=False):
+        self._dirty.add(feature)
+        if feature in ('values', 'structure', 'merges'):
+            self._book._invalidate = True
+        self._book._changed(structure)
+
+    @property
+    def merged_cells(self):
+        return tuple(region.ref for region in self._merges)
+
+    def _check_value_target(self, row, col):
+        for region in self._merges:
+            if contains(region, row, col) and (row, col) != region[:2]:
+                raise LiteExcelError('E_CONFLICT', '合并区仅允许写入左上角。', sheet=self.title,
+                                     cell=coordinate(row, col))
+        for region in self._groups:
+            if contains(region, row, col):
+                raise LiteExcelError('E_UNSUPPORTED', '不能单独修改共享或数组公式区域。',
+                                     sheet=self.title, cell=coordinate(row, col))
+
+    def _stale_array_result(self, row, col):
+        return self._book._invalidate and any(
+            region[:2] != (row, col) and contains(region, row, col) for region in self._arrays)
+
+    def merge_cells(self, ref):
+        self._book._check_edit()
+        region = Range.from_a1(ref)
+        self._bounds(region.r2, region.c2)
+        check(region[:2] != region[2:], 'E_FORMAT', '合并区域至少需要两个单元格。')
+        check(not self._book.write_only or region.r1 > self._height, 'E_WRITE_ONLY', '不能回改已提交行。')
+        check(not any(overlaps(region, other) for other in self._merges + self._groups),
+              'E_CONFLICT', '合并区域重叠或覆盖公式组。', sheet=self.title, cell=region.ref)
+        for row, cells in self._rows.items():
+            if region.r1 <= row <= region.r2:
+                check(not any(region.c1 <= c <= region.c2 and (row, c) != region[:2] for c in cells),
+                      'E_CONFLICT', '合并会覆盖已有值。', sheet=self.title, cell=region.ref)
+        self._merges.append(region)
+        self._touch('merges', True)
+
+    def unmerge_cells(self, ref):
+        self._random_access()
+        region = Range.from_a1(ref)
+        check(region in self._merges, 'E_CONFLICT', '需要完整匹配已有合并区。')
+        self._merges.remove(region)
+        self._touch('merges', True)
+
+    @property
+    def images(self):
+        return tuple(self._pictures)
+
+    def _attach(self, image, anchor):
+        check(isinstance(image, Image), 'E_FORMAT', '需要 Image 图片对象。')
+        limits = self._book.limits
+        check(len(image.data) <= limits.max_image_bytes, 'E_LIMIT', '单图超过限额。')
+        total = 0
+        for existing in self._book.media:
+            if existing.digest == image.digest and existing.data == image.data:
+                image = existing
+                break
+            total += len(existing.data)
+        else:
+            check(total + len(image.data) <= limits.max_media_bytes, 'E_LIMIT', '图片总量超过限额。')
+        picture = Picture(self, image, anchor)
+        self._pictures.append(picture)
+        return picture
+
+    def add_image(self, image, anchor):
+        self._book._check_edit()
+        picture = self._attach(image, anchor)
+        self._touch('images')
+        return picture
+
+    def remove_image(self, picture):
+        self._book._check_edit()
+        check(picture in self._pictures, 'E_CONFLICT', '图片实例不属于此工作表。')
+        self._pictures.remove(picture)
+        self._touch('images')
 
     @property
     def id(self):
@@ -171,21 +317,25 @@ class Worksheet(object):
         self._book._check_edit()
         value = self._book._validated_title(value, self)
         if self._title != value:
-            self._book._check_references()
+            edits = edit_references(self._book, self, rename=value)
+            self._book._apply_references(edits)
             self._title = value
             self._book._changed()
 
     @property
     def max_row(self):
         self._book._check_open()
-        return None if self._book.read_only else self._height
+        if self._book.read_only and self._book._source_format == 'csv':
+            return None
+        return max([self._height] + [region.r2 for region in self._merges])
 
     @property
     def max_column(self):
         self._book._check_open()
-        if self._book.read_only:
+        if self._book.read_only and self._book._source_format == 'csv':
             return None
-        return max(self._widths.values()) if self._widths else self._stream_width
+        width = max(self._widths.values()) if self._widths else self._stream_width
+        return max([width] + [region.c2 for region in self._merges])
 
     def _bounds(self, row, column):
         limits = self._book.limits
@@ -221,6 +371,7 @@ class Worksheet(object):
     def _assign(self, row, col, value):
         self._random_access()
         self._bounds(row, col)
+        self._check_value_target(row, col)
         value = normalize(value, self._book.limits)
         width = self._widths.get(row, 0)
         growth = max(0, col - width)
@@ -237,7 +388,26 @@ class Worksheet(object):
             self._widths[row] = col
             self._height = max(row, self._height)
             self._count += growth
-        self._book._changed(bool(growth))
+        self._serials.pop((row, col), None)
+        self._edited.add((row, col))
+        self._touch('values', bool(growth))
+
+    def _style(self, row, col, field, value):
+        self._random_access()
+        self._bounds(row, col)
+        point = (row, col)
+        growth = max(0, col - self._widths.get(row, 0))
+        self._check_count(self._count + growth)
+        index = self._book.styles.derive(self._styles.get(point, 0), field, value)
+        self._styles[point] = index
+        if field == 'number_format':
+            self._explicit_formats.add(point)
+        if growth:
+            self._widths[row] = col
+            self._height = max(row, self._height)
+            self._count += growth
+        self._restyled.add(point)
+        self._touch('styles', bool(growth))
 
     def append(self, row):
         self._book._check_edit()
@@ -251,6 +421,8 @@ class Worksheet(object):
         values = []
         for col, value in enumerate(iterator, 1):
             self._bounds(self._height + 1, col)
+            if value is not None and (self._merges or self._groups):
+                self._check_value_target(self._height + 1, col)
             values.append(normalize(value, self._book.limits))
         self._check_count(self._count + len(values))
         if self._book.write_only:
@@ -263,8 +435,10 @@ class Worksheet(object):
             self._count += len(values)
         else:
             self._store_row(values)
+            if self._book._source_format == 'xlsx':
+                self._edited.update((self._height, c) for c in range_iter(1, len(values) + 1))
         self._formulas += sum(isinstance(v, Formula) for v in values)
-        self._book._changed()
+        self._touch('values', True)
 
     def _store_row(self, values):
         """Append an already validated record, also used on import."""
@@ -286,20 +460,39 @@ class Worksheet(object):
                 for _ in range_iter(next_index, last + 1):
                     yield []
         else:
-            end = self._height if last is None else last
+            end = self.max_row if last is None else last
             for r in range_iter(first, end + 1):
                 cells = self._rows.get(r, {})
-                yield [cells.get(c) for c in range_iter(1, self._widths.get(r, 0) + 1)]
+                values = [cells.get(c) for c in range_iter(1, self._widths.get(r, 0) + 1)]
+                if self._arrays and self._book._invalidate:
+                    for c in cells:
+                        if self._stale_array_result(r, c):
+                            values[c - 1] = None
+                yield values
 
     def _export_rows(self):
         if self._spool is not None:
             return iter(self._spool)
-        return (_fields(row) for row in self._records())
+        def rows():
+            width = self.max_column if self._book._source_format == 'xlsx' or self._merges else None
+            if width:
+                self._check_count(width * self.max_row)
+            for r, row in enumerate(self._records(), 1):
+                if width and len(row) < width:
+                    row = list(row) + [None] * (width - len(row))
+                for region in self._merges:
+                    if region.r1 <= r <= region.r2:
+                        start = region.c1 if r == region.r1 else region.c1 - 1
+                        row[start:region.c2] = [None] * (region.c2 - start)
+                yield [(kind(v), v if isinstance(v, Formula) else field_text(v)) for v in row]
+        return rows()
 
     def iter_rows(self, min_row=1, min_col=1, max_row=None, max_col=None, values_only=False):
         self._book._check_open()
         check(not self._book.write_only, 'E_WRITE_ONLY', '只写模式不支持读取。')
         self._bounds(min_row, min_col)
+        if max_col is None and self._book._source_format == 'xlsx' and self.max_column >= min_col:
+            max_col = self.max_column
         end_row = min_row if max_row is None else max_row
         end_col = min_col if max_col is None else max_col
         self._bounds(end_row, end_col)
@@ -323,7 +516,9 @@ class Worksheet(object):
                 if values_only:
                     yield tuple(display_value(row[c - 1]) if c <= len(row) else None for c in cols)
                 elif self._book.read_only:
-                    yield tuple(Cell(self, r, c, row[c - 1] if c <= len(row) else None) for c in cols)
+                    styles = getattr(row, 'styles', {})
+                    yield tuple(Cell(self, r, c, row[c - 1] if c <= len(row) else None,
+                                     styles.get(c, 0)) for c in cols)
                 else:
                     yield tuple(Cell(self, r, c) for c in cols)
                 current()
@@ -334,14 +529,11 @@ class Worksheet(object):
         positive(amount)
         self._bounds(idx if rows else 1, 1 if rows else idx)
         self._bounds(amount if rows else 1, 1 if rows else amount)
-        self._book._check_references()
+        shift = (rows, idx, amount, delete)
+        edits = edit_references(self._book, self, shift=shift)
 
         def moved(n):
-            if n < idx:
-                return n
-            if not delete:
-                return n + amount
-            return None if n < idx + amount else n - amount
+            return shifted_index(n, idx, amount, delete)
 
         # Prepare replacement maps before touching the current grid or revision.
         height = self._height
@@ -365,9 +557,57 @@ class Worksheet(object):
                 grid[row] = cells
         count = sum(widths.values())
         self._check_count(count)
+        merges = []
+        for region in self._merges:
+            check(moved(region.r1 if rows else region.c1) is not None, 'E_CONFLICT',
+                  '删除合并区主格前请先取消合并。', sheet=self.title, cell=region.ref)
+            new = shifted_region(region, *shift)
+            self._bounds(new.r2, new.c2)
+            if new[:2] != new[2:]:
+                merges.append(new)
+        dimensions = self.row_dimensions if rows else self.column_dimensions
+        dims = {moved(k): v for k, v in dimensions.data.items() if moved(k) is not None}
+        if dims:
+            self._bounds(max(dims) if rows else 1, 1 if rows else max(dims))
+
+        def move_point(point):
+            r, c = point
+            return (moved(r), c) if rows else (r, moved(c))
+
+        pictures = []
+        for pic in self.images:
+            if pic.anchor_type == 'absoluteAnchor' or pic._edit_as == 'absolute':
+                continue
+            start = move_point(pic._point)
+            end = move_point(pic._end) if pic._end and pic._edit_as == 'twoCell' else pic._end
+            check(None not in start and (not end or None not in end), 'E_CONFLICT', '删除范围覆盖图片锚点。')
+            self._bounds(*start)
+            if end:
+                self._bounds(*end)
+            pictures.append((pic, start, end))
+        styles = {move_point(p): v for p, v in self._styles.items() if None not in move_point(p)}
+        serials = {move_point(p): v for p, v in self._serials.items() if None not in move_point(p)}
+        self._book._apply_references(edits)
+        if self._book._source_format == 'xlsx':
+            self._shifts.append(shift)
+            self._edited = {move_point(p) for p in self._edited if None not in move_point(p)}
+            self._restyled = {move_point(p) for p in self._restyled if None not in move_point(p)}
+        if not rows:
+            for ws, r, c, formula in edits[0]:
+                if ws is self and moved(c) is not None:
+                    grid[r][moved(c)] = formula
+        self._styles, self._serials = styles, serials
+        self._explicit_formats = {move_point(p) for p in self._explicit_formats if None not in move_point(p)}
+        self._merges, dimensions.data = merges, dims
+        for pic, point, end in pictures:
+            pic._point, pic._end = point, end
+            pic._updates.add('structure')
+            self._dirty.add('images')
         self._widths, self._rows, self._count = widths, grid, count
+        self._stream_width = 0
         self._height = height
-        self._book._changed()
+        self._formulas = sum(isinstance(v, Formula) for row in grid.values() for v in row.values())
+        self._touch('structure', True)
 
     def insert_rows(self, idx, amount=1):
         self._shift(True, idx, amount, False)
@@ -386,15 +626,38 @@ def _fields(row):
     return [(kind(v), field_text(v)) for v in row]
 
 
+def _style_property(name):
+    def get(cell):
+        return getattr(cell._sheet._book.styles[cell.style_id], name)
+
+    def set_value(cell, value):
+        cell._sheet._style(cell.row, cell.column, name, value)
+    return property(get, set_value)
+
+
 class Cell(object):
     """A coordinate view, or an immutable snapshot in a read-only iterator."""
-    __slots__ = ('_sheet', '_row', '_column', '_snapshot')
+    __slots__ = ('_sheet', '_row', '_column', '_snapshot', '_style_snapshot')
 
-    def __init__(self, sheet, row, column, snapshot=None):
+    def __init__(self, sheet, row, column, snapshot=None, style_id=0):
         self._sheet = sheet
         self._row = row
         self._column = column
         self._snapshot = snapshot
+        self._style_snapshot = style_id
+
+    @property
+    def style_id(self):
+        self._sheet._book._check_open()
+        if self._sheet._book.read_only:
+            return self._style_snapshot
+        return self._sheet._styles.get((self.row, self.column), 0)
+
+    font = _style_property('font')
+    fill = _style_property('fill')
+    border = _style_property('border')
+    alignment = _style_property('alignment')
+    number_format = _style_property('number_format')
 
     @property
     def row(self):
@@ -413,6 +676,8 @@ class Cell(object):
         self._sheet._book._check_open()
         if self._sheet._book.read_only:
             return self._snapshot
+        if self._sheet._arrays and self._sheet._stale_array_result(self.row, self.column):
+            return None
         return self._sheet._rows.get(self.row, {}).get(self.column)
 
     @property
@@ -434,12 +699,16 @@ class Cell(object):
 
     @formula.setter
     def formula(self, text):
-        self.value = None if text is None else Formula(text)
+        self.value = None if text is None else new_formula(text)
 
     @property
     def cached_value(self):
-        return None
+        value = self._raw
+        return value.cached if isinstance(value, Formula) else None
 
     @property
     def cache_state(self):
-        return 'absent'
+        value = self._raw
+        if not isinstance(value, Formula) or value.state == 'absent':
+            return 'absent'
+        return 'stale' if self._sheet._book._invalidate else value.state

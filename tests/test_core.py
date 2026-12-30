@@ -127,14 +127,14 @@ class CoreTests(Case):
         with Workbook() as book:
             ws = book.active
             ws['A1'] = 1
-            ws['B1'].formula = '=A1+1'
+            ws['B1'].formula = '=price+A1'
             self.assertEqual(ws['B1'].cache_state, 'absent')
             self.assertIsNone(ws['B1'].cached_value)
             revision = book.revision
             with self.fails('E_UNSUPPORTED'):
                 ws.insert_rows(1)
             self.assertEqual(book.revision, revision)
-            self.assertEqual(ws['B1'].value, '=A1+1')
+            self.assertEqual(ws['B1'].value, '=price+A1')
             ws['B1'] = '=A1+1'
             ws.insert_rows(1)
             self.assertIsNone(ws['B2'].formula)

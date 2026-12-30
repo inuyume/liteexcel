@@ -6,7 +6,7 @@ import sys
 
 from .compat import as_text, path_of
 from .core import Workbook
-from .detector import resolve_format
+from .detector import resolve_format, detect
 from .engines.base import SavePlan, SaveReport
 from .errors import LiteExcelError, check
 from .storage import Destination, Source
@@ -14,20 +14,25 @@ from .storage import Destination, Source
 
 def capabilities():
     missing = []
-    for name in ('csv', 'zlib'):
+    for name in ('csv', 'zlib', 'zipfile', 'xml.parsers.expat', 'xml.etree.ElementTree'):
         try:
             __import__(name)
         except ImportError:
             missing.append(name)
-    return dict(python=sys.version.split()[0], engines=[] if 'csv' in missing else ['csv'],
-                missing_modules=missing)
+    engines = [] if 'csv' in missing else ['csv']
+    if not set(missing) - {'csv'}:
+        engines.append('xlsx')
+    return dict(python=sys.version.split()[0], engines=engines, missing_modules=missing)
 
 
-def _csv():
+def _engine(fmt):
     try:
+        if fmt == 'xlsx':
+            from .engines import xlsx
+            return xlsx
         from .engines import csv_engine
     except ImportError:
-        raise LiteExcelError('E_UNSUPPORTED', '当前环境缺少 CSV 引擎所需的标准库模块。', format='csv')
+        raise LiteExcelError('E_UNSUPPORTED', '当前环境缺少该引擎所需的标准库模块。', format=fmt)
     return csv_engine
 
 
@@ -36,21 +41,26 @@ def _boolean_flags(*flags):
 
 
 def load(source, format=None, read_only=False, preserve=True, limits=None, **opts):
-    """Open an editable CSV or a lazy, read-only row source."""
+    """Open a workbook from a path or from the current position in a binary stream."""
     _boolean_flags(read_only, preserve)
     path = path_of(source)
     hint = path
     if path is None and format is None:
         hint = path_of(getattr(source, 'name', None))
-    fmt = resolve_format(hint, format)
-    engine = _csv()
-    options = engine.Options(opts, reading=True)
+    fmt = None
     book = Workbook(limits=limits)
-    book._source_format = fmt
     book._preserve = preserve
     book._read_only = read_only
     try:
         book._source = Source(source, path, book.limits.max_input_bytes)
+        fmt = detect(book._source, hint, format)
+        book._source_format = fmt
+        engine = _engine(fmt)
+        if fmt == 'xlsx':
+            check(not opts, 'E_FORMAT', '存在未知的 XLSX 读取参数。')
+            options = None
+        else:
+            options = engine.Options(opts, reading=True)
         engine.read(book, book._source, options, read_only)
     except LiteExcelError as exc:
         book.close()
@@ -58,7 +68,7 @@ def load(source, format=None, read_only=False, preserve=True, limits=None, **opt
         raise
     except (IOError, OSError, ValueError, TypeError):
         book.close()
-        raise LiteExcelError('E_IO', '打开 CSV 失败。', format=fmt)
+        raise LiteExcelError('E_IO', '打开工作簿失败。', format=fmt)
     except BaseException:
         book.close()
         raise
@@ -94,6 +104,17 @@ def _prepare(book, target, format=None, mode=None, strict=True, overwrite=False,
                       'E_CONFLICT', '只读模式需要另存到不同的目标。')
         dest = Destination(target, path, overwrite, max(book.limits.max_input_bytes,
                                                        book.limits.max_output_bytes))
+        engine = _engine(plan.format)
+        plan.capabilities = engine.capabilities()
+        if plan.format == 'xlsx':
+            check(sheet is None and projection is None and not opts, 'E_FORMAT', '存在未知的 XLSX 保存参数。')
+            archive = engine.prepare(book, plan, strict)
+            try:
+                _current(book, plan.revision, verify_content=False)
+                return plan, (dest, book, archive)
+            except BaseException:
+                archive.close()
+                raise
         check(projection in (None, 'values'), 'E_FORMAT', 'CSV 仅支持 values 投影。')
         if sheet is None:
             check(len(book.sheets) == 1, 'E_SHEET_REQUIRED', '多工作表导出 CSV 必须指定 sheet。')
@@ -102,14 +123,24 @@ def _prepare(book, target, format=None, mode=None, strict=True, overwrite=False,
             ws = book._select(sheet)
         plan.sheet = ws.title
         plan.sheet_count = 1
+        resources = {'styles': ws._styled_count if book.read_only else len(ws._styles),
+                     'images': len(ws.images), 'merges': len(ws.merged_cells),
+                     'dimensions': len(ws.row_dimensions.data) + len(ws.column_dimensions.data)}
+        if book._package and book._package.protected:
+            resources['template_parts'] = len(book._package.protected)
+        if book._source_format == 'xlsx' or any(resources.values()):
+            check(projection == 'values', 'E_LOSS', '导出 CSV 需要 projection="values" 授权文本投影。')
+            for name, count in resources.items():
+                if count:
+                    plan.record('dropped_' + name, count)
+            plan.actions.append('drop')
+            plan.warn('W_VALUES_ONLY', 'CSV 仅保留所选表的字段值。')
         if len(book.sheets) > 1:
             plan.record('omitted_sheets', len(book.sheets) - 1)
             plan.actions.append('drop')
             plan.warn('W_SHEET_SELECTION', 'CSV 只导出选中的工作表。')
         defaults = dict(book._dialect) if plan.mode == 'preserve' else {}
         defaults.update(opts)
-        engine = _csv()
-        plan.capabilities = engine.capabilities()
         options = engine.Options(defaults)
         engine.write(ws, options, plan=plan)
         _current(book, plan.revision, verify_content=False)
@@ -126,7 +157,10 @@ def _prepare(book, target, format=None, mode=None, strict=True, overwrite=False,
 
 
 def plan_save(book, target, **opts):
-    return _prepare(book, target, **opts)[0]
+    plan, prepared = _prepare(book, target, **opts)
+    if prepared and plan.format == 'xlsx':
+        prepared[2].close()
+    return plan
 
 
 def save(book, target, **opts):
@@ -136,10 +170,16 @@ def save(book, target, **opts):
         error.plan = plan
         raise error
     dest, ws, options = prepared
-    engine = _csv()
+    engine = _engine(plan.format)
 
     def write(handle):
-        actual = engine.write(ws, options, handle=handle)
+        if plan.format == 'xlsx':
+            if dest.path is None:
+                # A caller-owned stream cannot roll back after the first write.
+                engine.validate(None, book, options)
+            actual = engine.write(options, handle, plan)
+        else:
+            actual = engine.write(ws, options, handle=handle)
         check(actual == (plan.row_count, plan.byte_count), 'E_CONFLICT', '写入结果与预检不一致。')
 
     def validate(path):
@@ -160,9 +200,12 @@ def save(book, target, **opts):
         exc.plan = plan
         raise
     except (IOError, OSError, ValueError, TypeError):
-        error = LiteExcelError('E_IO', '写入、校验或提交 CSV 失败。', format=plan.format)
+        error = LiteExcelError('E_IO', '写入、校验或提交工作簿失败。', format=plan.format)
         error.plan = plan
         raise error
+    finally:
+        if plan.format == 'xlsx':
+            options.close()
     return SaveReport(plan)
 
 

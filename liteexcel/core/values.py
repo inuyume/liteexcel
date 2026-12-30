@@ -7,6 +7,7 @@ from collections import namedtuple
 
 from ..compat import as_text, binary_type, integer_types, text_type, utf8
 from ..errors import LiteExcelError, check
+from .dates import ExcelLeapDay
 
 
 class ErrorValue(namedtuple('_ErrorValue', 'code')):
@@ -19,14 +20,36 @@ class ErrorValue(namedtuple('_ErrorValue', 'code')):
         return tuple.__new__(cls, (code,))
 
 
-class Formula(namedtuple('_Formula', 'text')):
+class Formula(namedtuple('_Formula', 'text cached state')):
     """Explicit expression text; a new formula has no source cache."""
     __slots__ = ()
 
-    def __new__(cls, text):
+    def __new__(cls, text, cached=None, state='absent'):
         text = as_text(text)
         check(text.startswith('=') and text[1:].strip(), 'E_FORMAT', '公式须以 = 开头并含有表达式。')
-        return tuple.__new__(cls, (text,))
+        return tuple.__new__(cls, (text, cached, state))
+
+
+def new_formula(text):
+    """Check delimiters outside quoted tokens without evaluating a formula."""
+    formula = Formula(text)
+    body = formula.text[1:].strip()
+    check(not body.startswith('=') and body[-1] not in '+-*/^&=<>:,;', 'E_FORMAT', '公式缺少操作数。')
+    stack, quote = [], None
+    pairs = {'(': ')', '[': ']', '{': '}'}
+    for char in body:
+        check(ord(char) >= 32 or char in '\t\n\r', 'E_FORMAT', '公式包含非法控制字符。')
+        if quote:
+            if char == quote:
+                quote = None
+        elif char in ('"', "'"):
+            quote = char
+        elif char in pairs:
+            stack.append(pairs[char])
+        elif char in (')', ']', '}'):
+            check(stack and stack.pop() == char, 'E_FORMAT', '公式括号不匹配。')
+    check(not quote and not stack, 'E_FORMAT', '公式引号或括号未闭合。')
+    return formula
 
 
 def kind(value):
@@ -38,7 +61,7 @@ def kind(value):
         return 'number'
     if isinstance(value, text_type):
         return 'text'
-    if isinstance(value, (datetime.date, datetime.time)):
+    if isinstance(value, (datetime.date, datetime.time, ExcelLeapDay)):
         return 'date'
     if isinstance(value, ErrorValue):
         return 'error'
@@ -60,7 +83,7 @@ def field_text(value):
         return value.code
     if isinstance(value, Formula):
         return value.text
-    if isinstance(value, (datetime.date, datetime.time)):
+    if isinstance(value, (datetime.date, datetime.time, ExcelLeapDay)):
         return as_text(value.isoformat())
     if isinstance(value, float):
         return as_text(repr(value))

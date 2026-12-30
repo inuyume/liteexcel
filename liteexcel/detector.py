@@ -18,9 +18,21 @@ def resolve_format(path, requested, writing=False):
         check(not ext or ext == requested or
               (not writing and ext not in ('csv', 'xls', 'xlsx', 'xlsb', 'xlsm')),
               'E_FORMAT', '指定格式与扩展名冲突。', format=requested)
-    check(requested == 'csv', 'E_UNSUPPORTED', '当前版本仅提供 CSV 引擎。',
+    check(requested in ('csv', 'xlsx'), 'E_UNSUPPORTED', '当前版本支持 CSV 和 XLSX。',
           format=requested)
     return requested
+
+
+def detect(source, path, requested):
+    with source.open() as raw:
+        signature = raw.read(8)
+    suffix = os.path.splitext(path)[1].lower() if path else ''
+    if signature.startswith((b'PK\x03\x04', b'PK\x05\x06')):
+        if requested is None and suffix not in ('.csv', '.xls', '.xlsm', '.xlsb'):
+            return 'xlsx'
+    if signature == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1' and not requested and suffix != '.csv':
+        raise LiteExcelError('E_UNSUPPORTED', '不支持旧版 XLS 或加密 OLE 容器。')
+    return resolve_format(path, requested)
 
 
 def check_header(header, encoding, dialect):

@@ -7,6 +7,7 @@ import io
 
 from ..compat import PY2, as_text, is_integer, utf8
 from ..core.coordinates import coordinate
+from ..core.values import Formula, field_text, kind as value_kind
 from ..detector import check_header
 from ..errors import LiteExcelError, check
 from ..limits import MIB
@@ -188,8 +189,16 @@ def _project(sheet, options, plan=None):
                     raise LiteExcelError('E_LOSS', '导出公式需要明确选择 formula_mode。',
                                          format='csv', sheet=sheet.title, cell=coordinate(r, c))
                 if options.formula_mode == 'cached':
-                    raise LiteExcelError('E_CACHE_MISSING', '公式没有可用的源缓存。',
-                                         format='csv', sheet=sheet.title, cell=coordinate(r, c))
+                    if not isinstance(text, Formula) or text.state != 'source' or sheet._book._invalidate:
+                        raise LiteExcelError('E_CACHE_MISSING', '公式没有可用的源缓存或缓存已过期。',
+                                             format='csv', sheet=sheet.title, cell=coordinate(r, c))
+                    kind, text = value_kind(text.cached), field_text(text.cached)
+                    if plan is not None:
+                        if 'source_cache' not in plan.changes:
+                            plan.warn('W_SOURCE_CACHE', '导出的是源文件缓存，未重新计算。')
+                        plan.record('source_cache', cell=coordinate(r, c))
+                elif isinstance(text, Formula):
+                    text = text.text
             if plan is not None and kind != 'text':
                 plan.record(kind + '_to_text', cell=coordinate(r, c))
             if options.encoding not in ('utf-8', 'utf-8-sig', 'gb18030'):
@@ -210,6 +219,7 @@ def _project(sheet, options, plan=None):
                 text = "'" + text
                 if plan is not None:
                     plan.record('safe_text', cell=coordinate(r, c))
+            check('\x00' not in text, 'E_FORMAT', 'CSV 不能包含 NUL。', format='csv', sheet=sheet.title)
             size = len(utf8(text))
             if size > limits.max_field_bytes or (size if PY2 else len(text)) > parser_limit:
                 raise LiteExcelError('E_LIMIT', '导出字段超过字节限额。', format='csv',
