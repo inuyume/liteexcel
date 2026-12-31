@@ -1,6 +1,6 @@
 # liteexcel 验收记录
 
-日期：2026-12-30。对应设计稿 v1.0 的兼容基座、CSV 和 XLSX 阶段。测试用外部程序和第三方阅读器均在项目目录外运行，库和常规测试只依赖 Python 标准库。
+日期：2026-12-31。对应设计稿 v1.0 的兼容基座、CSV、XLSX 和 XLS 基础读写阶段。测试用外部程序和第三方阅读器均在项目目录外运行，库和常规测试只依赖 Python 标准库。
 
 ## 已运行的环境
 
@@ -8,16 +8,16 @@ Ubuntu 24.04，Linux 6.6.87.2（WSL2），x86-64。解释器使用 `-B -S`，禁
 
 | CPython | 单元及集成测试 | 与 CPython 2.7.18 的双向互读 |
 | --- | --- | --- |
-| 2.7.18，宽 Unicode 构建 | 63/63 通过 | 三组均通过 |
-| 3.6.9 | 63/63 通过 | 每方向 8 份 CSV、1 份 XLSX，全部通过 |
-| 3.9.2 | 63/63 通过 | 每方向 8 份 CSV、1 份 XLSX，全部通过 |
-| 3.12.3 | 63/63 通过 | 每方向 8 份 CSV、1 份 XLSX，全部通过 |
+| 2.7.18，宽 Unicode 构建 | 94/94 通过 | 三组均通过 |
+| 3.6.9 | 94/94 通过 | 每方向 8 份 CSV、1 份 XLSX、1 份 XLS，全部通过 |
+| 3.9.2 | 94/94 通过 | 每方向 8 份 CSV、1 份 XLSX、1 份 XLS，全部通过 |
+| 3.12.3 | 94/94 通过 | 每方向 8 份 CSV、1 份 XLSX、1 份 XLS，全部通过 |
 
-CSV 覆盖 UTF-8、UTF-8 BOM、UTF-16、GB18030，各用默认方言和“分号 + 反斜线转义”两种设置。XLSX 核对中文和非 BMP 表名、合并、样式、日期、错误值、等号文本、公式、图片锚点及原始字节。合计 48 次 CSV 和 6 次 XLSX 跨版本互读。另在 2.7.18 和 3.12.3 上模拟缺少 `zlib`，导入、能力查询和 CSV 读取通过，请求 XLSX 返回 `E_UNSUPPORTED`。
+CSV 覆盖 UTF-8、UTF-8 BOM、UTF-16、GB18030，各用默认方言和“分号 + 反斜线转义”两种设置。XLS 和 XLSX 均核对中文与非 BMP 表名、合并、样式、日期、错误值和等号文本。XLS 另核对跨记录长字符串及 `IV65536` 边界，XLSX 另核对公式、图片锚点及原始字节。共 60 次跨版本互读。另在 2.7.18 和 3.12.3 上模拟缺少 `zlib`，导入、能力查询、CSV 读取和 XLS 读写通过，请求 XLSX 返回 `E_UNSUPPORTED`。
 
-单独将 `liteexcel/` 复制到空目录后，四种解释器的顶层公开名称导入、能力查询和二进制流读写均通过。[中文使用手册](usage.md)的 7 个 Python 示例在 2.7.18 和 3.12.3 上运行通过。
+单独将 `liteexcel/` 复制到空目录后，四种解释器的顶层公开名称导入、能力查询和二进制流读写均通过。[中文使用手册](usage.md)的 9 个 Python 示例在 2.7.18 和 3.12.3 上运行通过。
 
-Windows、macOS、32 位、Python 2.7 窄 Unicode 构建和其余解释器版本未执行。已在 LibreOffice Calc 无界面模式下打开并重算；Microsoft Excel 和图形界面渲染未执行。旧版 XLS 及其与 XLSX 的交叉转换未执行。
+Windows、macOS、32 位、Python 2.7 窄 Unicode 构建和其余解释器版本未执行。已用 LibreOffice Calc 无界面模式打开和另存；Microsoft Excel 和图形界面渲染未执行。XLS 公式与图片属于后续阶段，本次仅验证明确拒绝，未执行含这两类对象的 XLS 业务往返。
 
 ## 回归覆盖
 
@@ -33,9 +33,20 @@ Windows、macOS、32 位、Python 2.7 窄 Unicode 构建和其余解释器版本
 | T04 | 公式缓存失效、共享与数组区域保护、结构引用与名称更新、失效计算链及其关系清理 | XLSX 通过 |
 | T05 | PNG、JPEG 去重、移动、调尺寸、跨表复用和按实例删除；单格、双格、绝对锚点 | XLSX 通过 |
 | T06–T09 | 真实模板、CSV 文本投影、不同 ZIP 路径、损坏索引和关系、资源配额、DTD 和实体、宏部件、危险命名空间重写 | XLSX 相关用例通过 |
-| M0 Excel 风险样本 | 两份 XLS 拒绝读取，三份 XLSX 作为真实格式输入；伪 CSV 输入均拒绝 | 通过 |
+| T02 / T03 · XLS | 读写基本类型、样式空格、日期系统、调色板、合并与行列尺寸，修改共享字体不影响其他格 | 通过 |
+| T06 / T07 · XLS | XLS 与 CSV、XLSX 互转，定位越界坐标，拒绝无损映射失败；顺序读写、中止迭代、输出回读失败时保护原件 | 通过 |
+| T08 / T09 · XLS | MiniFAT、普通 FAT、扩展 DIFAT、v3/v4、跨记录宽窄字符、富文本、记录长度与索引、目录环和重复扇区、FILEPASS 拒绝 | 基础范围通过 |
+| Excel 风险样本 | `sst.xls` 可编辑；`shared-images.xls` 在 B1 返回 `E_UNSUPPORTED`；图表扩展模板可保留；伪 CSV 输入拒绝 | 通过 |
 
 **独立 CSV 对照：**使用 Go 1.22.2 标准库 `encoding/csv` 读取 3.12.3 生成的 UTF-8 文件并比对 6 行，再让 liteexcel 读取 Go 写出的 6 行。中文、逗号、双引号、前导零、非 BMP 字符、等号文本、字段内 LF 和尾空列一致。Go 跳过空记录，并将单个空字段写成空行，因此空记录与单空字段的区分使用手工构造的 T01 样本验证。Go 仅用于此次独立核对。
+
+## XLS 独立验证
+
+- **容器与工作簿**：olefile 0.47 独立读取 v3/v4 测试容器，覆盖 0、4,095、4,096 字节的流和多扇区长流。检查 60 万个唯一字符串的 XLS，文件为 17,084,416 字节，`Workbook` 流为 16,948,715 字节，含 261 个 FAT 扇区和 2 个扩展 DIFAT 扇区。olefile 未报告结构问题。xlrd 2.0.2 与 python-calamine 0.12.0 均读到 60,000 行、10 列；xlrd 末格为 `id-599999`。
+- **独立生成的模板**：在 `sst.xls`、`xls-rows.xls`、`xls-mini.xls`、`xls-rich.xls` 的第一张表修改 A2、B4 及样式后另存。xlrd 核对数值、字体及颜色、填充、边框、对齐和行列尺寸；Calamine 核对修改值。原来的 7,200 个汉字、富文本分段和常见属性流均保持一致。Calc 24.2.7.2 打开四份结果并另存为 XLSX，再读回修改值及样式通过。
+- **补充对照**：从 [Apache POI 测试目录](https://github.com/apache/poi/tree/trunk/test-data/spreadsheet) 临时取 `Simple.xls`、`SimpleMultiCell.xls`、`SimpleWithStyling.xls` 进行载入与修改，xlrd 确认另存结果；`SimpleWithFormula.xls` 在 `Sheet1!A3` 被明确拒绝。这些第三方文件未随项目分发。
+- **应用差异**：Calc 打开新建的 XLS 后再导出 XLSX 时可能将布尔值和错误值改为 `TRUE()`、`FALSE()`、`NA()` 等公式，将空文本变成空白，并替换本机缺少的中文字体。原始 XLS 的 `BOOLERR`、空字符串和字体用 xlrd 独立核对。中文长文本、非 BMP 字符、`IV65536` 的值经 Calc 转存后核对通过。
+- **规范核对**：[MS-CFB 13.0](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-cfb/53989ce4-7b05-4f8d-829b-d08d6148375b) §2.1–2.7（扇区、头部、分配表和目录）；[MS-XLS 12.2](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-xls/cd03cb5f-ca02-4934-a391-bb674cb8aa06) §2.1.7.20、§2.2.1（子流、行块），§2.4.28、78、107、144、221、265（偏移与字符串），§2.4.122、126、168、188、353 及 §2.5.20、129、161、217、282、293（样式、合并、数字与 Unicode）。
 
 ## XLSX 独立验证
 
@@ -45,7 +56,7 @@ Windows、macOS、32 位、Python 2.7 窄 Unicode 构建和其余解释器版本
 
 ## 顺序读写抽测
 
-CPU：Intel Core i7-13650HX。每份样本 100,000 行 × 10 列，ASCII 字段 `id-000000` 到 `id-999999`。高重复每行复用同样 10 个值，高唯一全部不同。四个进程并行各运行一次。写入耗时包括构造数据、只写暂存、预检、写文件、同步、回读校验和提交；读取耗时含逐字段比对。用 `os.times()[4]` 记录经过时间，`resource.getrusage` 记录进程峰值，含解释器与运行环境开销。
+CPU：Intel Core i7-13650HX。CSV、XLSX 为 100,000 行 × 10 列，XLS 为 60,000 行 × 10 列。ASCII 字段为 `id-` 加 6 位数字。高重复每行复用同样 10 个值，高唯一全部不同。每种格式四个进程并行各运行一次。写入耗时包括构造数据、只写暂存、预检、写文件、同步、回读校验和提交；读取耗时含逐字段比对。用 `os.times()[4]` 记录经过时间，`resource.getrusage` 记录进程峰值，含解释器与运行环境开销。CSV 和 XLSX 是前期记录，XLS 为本次实测。
 
 ### CSV
 
@@ -57,6 +68,17 @@ CPU：Intel Core i7-13650HX。每份样本 100,000 行 × 10 列，ASCII 字段 
 | 3.12.3 | 高唯一 | 4.63 | 0.80 | 31,196 |
 
 四份样本均完整读回。每份只写行暂存长度 15,700,000 字节，待提交 CSV 长度 10,100,000 字节；提交前两者同时存在，总逻辑长度 25,800,000 字节。实际磁盘块占用由文件系统决定。数据用于复现此次检查，不表示其他硬件或输入的性能保证。
+
+### XLS
+
+| 解释器 | 样本 | 写入（秒） | 只读核对（秒） | 峰值 RSS（KiB） | XLS 字节数 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2.7.18 | 高重复 | 12.85 | 8.98 | 62,784 | 9,822,720 |
+| 2.7.18 | 高唯一 | 18.46 | 11.30 | 61,368 | 17,084,416 |
+| 3.12.3 | 高重复 | 6.94 | 5.28 | 58,444 | 9,822,720 |
+| 3.12.3 | 高唯一 | 11.25 | 7.07 | 59,524 | 17,084,416 |
+
+四次均逐行核对全部 60 万个字段。每份行暂存文件为 9,420,000 字节，另需 SST、行块、BIFF、OLE2 和验证暂存空间。暂存目录峰值未测量；共享字符串索引随唯一值数量增长。
 
 ### XLSX
 
@@ -78,6 +100,8 @@ python -B -S -m unittest discover -s tests -p "test_*.py"
 python3 -B -S -m tests.cross_version /path/to/python2.7
 python -B -S -m tests.benchmark repeat
 python -B -S -m tests.benchmark unique
+python -B -S -m tests.benchmark repeat 60000 xls
+python -B -S -m tests.benchmark unique 60000 xls
 python -B -S -m tests.benchmark repeat 100000 xlsx
 python -B -S -m tests.benchmark unique 100000 xlsx
 ```

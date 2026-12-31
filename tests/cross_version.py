@@ -59,7 +59,28 @@ def run(directory, operation):
                     and sheet['C3'].formula == '=C2+1' and sheet.images[0].anchor == 'D4'
                     and sheet.images[0].data == png):
                 raise AssertionError('XLSX mismatch: ' + path)
-    print(sys.version.split()[0], operation, '8 CSV + 1 XLSX OK')
+    path = os.path.join(directory, 'book.xls')
+    long_text = '跨记录\U0001f642' * 2500
+    if operation == 'write':
+        with Workbook() as book:
+            sheet = book.active
+            sheet.title = title
+            sheet.merge_cells('A1:B1')
+            sheet['A1'] = '月度汇总'
+            sheet['A1'].font = Font(name='宋体', size=14, bold=True, color='285572')
+            sheet.append(values)
+            sheet['A3'] = long_text
+            book.create_sheet('说明')['IV65536'] = '边界'
+            book.save(path)
+    else:
+        with load(path) as book:
+            sheet = book.active
+            if not (book.sheet_names == [title, '说明'] and sheet.merged_cells == ('A1:B1',)
+                    and sheet['A1'].font == Font(name='宋体', size=14, bold=True, color='285572')
+                    and next(sheet.iter_rows(min_row=2, values_only=True)) == values
+                    and sheet['A3'].value == long_text and book['说明']['IV65536'].value == '边界'):
+                raise AssertionError('XLS mismatch: ' + path)
+    print(sys.version.split()[0], operation, '8 CSV + 1 XLSX + 1 XLS OK')
 
 
 def cross_version(other):

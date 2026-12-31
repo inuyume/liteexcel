@@ -1,8 +1,8 @@
 # liteexcel 中文使用手册
 
-使用 Python 标准库创建、读取、编辑和转换 **CSV 与 XLSX**。把 `liteexcel/` 整个目录复制到应用入口脚本旁或 `PYTHONPATH` 下即可使用，无需安装依赖。`tests/` 只用于验收。
+使用 Python 标准库创建、读取、编辑和转换 **CSV、XLS 与 XLSX**。把 `liteexcel/` 整个目录复制到应用入口脚本旁或 `PYTHONPATH` 下即可使用，无需安装依赖。`tests/` 只用于验收。
 
-支持普通文本 CSV 和常见的无宏、未加密 OOXML Transitional 工作簿。旧版 `.xls` 暂不支持。实测环境、样本和限制见[验收记录](verification.md)。
+支持普通文本 CSV、Excel 97–2003 的 OLE2 / BIFF8 工作簿和常见的 OOXML Transitional 工作簿。Excel 文件须无宏且未加密。实测环境、样本和限制见[验收记录](verification.md)。
 
 ## 快速开始
 
@@ -37,6 +37,63 @@ with load('明细.csv') as wb:
 
 示例使用新路径。`save()` 默认拒绝已有目标；需要覆盖时显式传入 `overwrite=True`。退出 `with` 只释放资源，不触发保存。
 
+## XLS 工作簿
+
+`.xls` 通过同一个 `Workbook`、`load()`、`save()` 和 `convert()` 接口读写。载入时先校验 OLE2 扇区、目录和 `Workbook` 或 `Book` 流，再确认 BIFF8 版本。可从没有文件名的二进制流识别 XLS。写出使用 v3 复合文档，小于 4,096 字节的流通过 MiniFAT 存储。XLS 读写不需要 `zlib`。
+
+```python
+# -*- coding: utf-8 -*-
+from __future__ import unicode_literals
+from liteexcel import Workbook, Font, PatternFill, load, convert
+
+with Workbook() as wb:
+    ws = wb.active
+    ws.title = '库存'
+    ws.merge_cells('A1:B1')
+    ws['A1'] = '库存清单'
+    ws['A1'].font = Font(name='宋体', bold=True, size=14, color='285572')
+    ws['A1'].fill = PatternFill('solid', 'DCEFE9')
+    ws.row_dimensions[1].height = 24
+    ws.column_dimensions['A'].width = 18
+    ws.append(['00123', 120])
+    ws.append(['00124', 80])
+    wb.create_sheet('说明')['A1'] = '编号按文本保存'
+    wb.save('库存.xls')
+
+with load('库存.xls') as wb:
+    wb['库存']['B3'] = 90
+    wb.save('更新库存.xls')
+    wb.save('库存.csv', sheet='库存', projection='values')
+
+convert('更新库存.xls', '库存.xlsx')
+convert('库存.xlsx', '兼容版.xls')
+```
+
+### 兼容范围
+
+- **数据和布局**：支持数值、布尔、错误值、文本、样式空白、日期和时间。支持字体、颜色、填充、四边及对角边框、对齐、数字格式、行高、列宽、隐藏行列和合并区域。日期系统和样式接口同下方 XLSX 示例。字符串 `'=2+3'` 始终按文本保存。
+- **保留保存**：未修改的文件可原样另存。编辑后会重排 OLE2 扇区、保留常见文档属性流、保留原有样式索引，并修正工作表与共享字符串偏移。未替换的富文本保留原有分段和附加数据。修改富文本的 `.value` 会将该格改为普通文本。含未知依赖的记录可能只允许原样复制；检查 `plan.errors[0].part`、`.offset` 和 `.sheet` 可定位原因。
+- **格式转换**：从 Excel 导出 CSV 使用 `projection='values'`，多表还要指定 `sheet`。从 CSV 转 XLS 时按原生文本写入。跨格式重建时，来源特有的富文本、图表或扩展可能触发 `E_LOSS`。可解析的无色调主题色按来源主题转为固定 RGB，并在报告中记录 `theme_to_rgb`。缺少主题、颜色超出调色板或无法准确映射时，预检会报错。
+- **能力边界**：XLS 公式令牌及图片对象暂不支持。打开含此类对象的 XLS，或将含公式、图片的工作簿保存为 XLS，会返回 `E_UNSUPPORTED`。旧于 BIFF8 的文件、嵌套存储、加密、宏表、嵌入对象也不在支持范围内。
+
+### 保存前检查
+
+XLS 每表最多 **65,536 行、256 列**，最后一格为 `IV65536`。每格文本最多 32,767 个 UTF-16 码元，非 BMP 字符占两个码元。最多 56 个可分配调色板色位、4,050 个 XF 记录（含内置格式），缩进最多 15。数值型长编号建议预先转为文本。超限时库不会自动截断、拆表或近似替色。行高和字号按 1/20 磅、列宽按 1/256 字符宽度写出，必要的取整记在 `plan.changes` 中。
+
+```python
+# -*- coding: utf-8 -*-
+from __future__ import print_function, unicode_literals
+from liteexcel import load
+
+with load('库存.xlsx') as wb:
+    plan = wb.plan_save('旧系统.xls')
+    if plan.ok:
+        wb.save('旧系统.xls')
+    else:
+        error = plan.errors[0]
+        print(error.code, error.sheet, error.cell)
+```
+
 ## XLSX 工作簿
 
 ### 创建一份月度汇总表
@@ -69,7 +126,7 @@ with Workbook() as wb:
     wb.save('汇总.xlsx')
 ```
 
-`load('汇总.xlsx')` 默认以可编辑模式打开。也可用 `load(stream)` 从 ZIP 签名、内容类型和关系图识别 XLSX。XLSX 依赖标准库 `zipfile`、`zlib` 和 XML 模块；缺少这些模块时可继续使用 CSV。
+`load('汇总.xlsx')` 默认以可编辑模式打开。也可用 `load(stream)` 从 ZIP 签名、内容类型和关系图识别 XLSX。XLSX 依赖标准库 `zipfile`、`zlib` 和 XML 模块；缺少这些模块时可继续使用 CSV 和 XLS。
 
 ### 样式、布局和日期
 
@@ -171,7 +228,7 @@ report = convert('old.csv', 'new.csv',
                  encoding='utf-8-sig', delimiter=',')
 ```
 
-`convert()` 将 `read_options` 传给 `load()`，其余参数传给 `save()`。输入输出流必须是不同的对象，二进制输出流需要 `format='csv'` 或 `format='xlsx'`。调用方的流默认不关闭，读写会推进流位置。
+`convert()` 将 `read_options` 传给 `load()`，其余参数传给 `save()`。输入输出流必须是不同的对象，二进制输出流需要 `format='csv'`、`format='xls'` 或 `format='xlsx'`。调用方的流默认不关闭，读写会推进流位置。
 
 ## 工作簿与稀疏网格
 
@@ -183,7 +240,7 @@ report = convert('old.csv', 'new.csv',
 | `cell.kind` / `cell.value` | 区分 `blank`、`text`、`number`、`boolean`、`date`、`error`、`formula`；`ws['B2'] = value` 等价于设置 `.value`。 |
 | `cell.formula` | 设置以 `=` 开头的非空表达式。赋普通值可移除公式及缓存。 |
 | `ws.append(iterable)` | 在最后一行后追加，空列表生成空记录。`max_row`、`max_column` 是网格范围；只读 CSV 模式下未知，返回 `None`。 |
-| `ws.iter_rows(min_row=1, min_col=1, max_row=None, max_col=None, values_only=False)` | CSV 保留原生行宽，载入的 XLSX 默认按有效区域宽度迭代。指定边界为闭区间，缺失位置对应 `None`。传 `values_only=True` 取得值元组。迭代中发生结构变化时报 `E_CONFLICT`。 |
+| `ws.iter_rows(min_row=1, min_col=1, max_row=None, max_col=None, values_only=False)` | CSV 保留原生行宽，载入的 XLS 和 XLSX 默认按有效区域宽度迭代。指定边界为闭区间，缺失位置对应 `None`。传 `values_only=True` 取得值元组。迭代中发生结构变化时报 `E_CONFLICT`。 |
 | `ws.insert_rows(idx, amount=1)` / `delete_rows` / `insert_cols` / `delete_cols` | 在 `idx` 前插入或从 `idx` 起删除；先检查坐标、限额和引用，再整体提交。失败不改变网格和 `wb.revision`。 |
 | `wb.close()` | 可重复调用。关闭后再读取单元格、继续迭代或保存报 `E_CLOSED`。同一个工作簿不支持并发写。 |
 
@@ -199,7 +256,7 @@ with load('input.csv', read_only=True) as src, Workbook(write_only=True) as dst:
     dst.save('filtered.csv')
 ```
 
-`read_only=True` 不建立可编辑网格，单元格是快照。CSV 按需解析；XLSX 暂存 ZIP，先流式扫描并校验各表，再按需逐行读取，较大的共享字符串表转入临时文件。`write_only=True` 只接受按行追加，已提交行不能回改，合并和行列尺寸应预先声明。预检、写出和回读校验可多次顺序扫描。使用上下文管理器可在中途退出时释放资源。
+`read_only=True` 不建立可编辑网格，单元格是快照。CSV 按需解析；XLS 和 XLSX 先暂存容器并扫描工作表，再按需逐行读取。较大的共享字符串表转入临时文件，索引仍占用内存。`write_only=True` 只接受按行追加，已提交行不能回改，合并和行列尺寸应预先声明。XLS 分阶段暂存行块和工作簿流，最后封装为 OLE2。预检、写出和回读校验可多次顺序扫描。使用上下文管理器可在中途退出时释放资源。
 
 ## 保存预检、诊断和文件保护
 
@@ -222,7 +279,7 @@ with load('input.csv') as wb:
 
 - `plan_save()` 不写目标。`SavePlan` 提供 `ok`、`format`、`mode`、`revision`、`capabilities`、`sheet`、`sheet_count`、`row_count`、`byte_count`、`actions`、`changes`、`samples`、`warnings`、`errors`。遇到阻断错误时停止，计数可能不完整。每类变更最多列出 5 个示例坐标。
 - `save()` 重新预检，返回 `SaveReport`，包含本次 `.plan`、格式、表数、行数、字节数和变更诊断。新建默认 `mode='rebuild'`；从 CSV 加载且 `preserve=True` 时默认 `mode='preserve'`，继承分隔符、引号与转义设置，输出编码和换行仍采用写入默认值，或由调用方明确指定。`preserve=False` 的簿只能重建。
-- 路径输出先写同目录受限临时文件，刷新、同步、重新解析。CSV 逐行核对，XLSX 核对包内容、关系、工作表和资源清单。提交前检查修订号与文件版本。已有普通文件须明确允许覆盖且平台具备原子替换能力。新路径在 POSIX 用硬链接防止并发覆盖，在 Windows 用不覆盖已有目标的重命名。不支持所需操作的文件系统会报错。调用方提供的输出流无法保证回滚。
+- 路径输出先写同目录受限临时文件，刷新、同步、重新解析。CSV 逐行核对；XLS 核对容器、BIFF 子流、记录索引和工作表清单；XLSX 核对包内容、关系、工作表和资源清单。提交前检查修订号与文件版本。已有普通文件须明确允许覆盖且平台具备原子替换能力。新路径在 POSIX 用硬链接防止并发覆盖，在 Windows 用不覆盖已有目标的重命名。不支持所需操作的文件系统会报错。调用方提供的输出流无法保证回滚。
 - 版本检查结合文件标识、大小、时间戳和内容摘要。它能发现同大小、相同修改时间的改写，不提供跨进程文件锁。`strict=False` 不能绕过格式、选表、缓存、限额或冲突检查。
 - `LiteExcelError` 提供 `code`、`message`、`format`、`sheet`、`cell`、`part`、`offset`，未知位置为 `None`。保存失败时可查看 `.plan`。按 `code` 分支，例如 `E_FORMAT`、`E_ENCODING`、`E_CORRUPT`、`E_LIMIT`、`E_UNSUPPORTED`、`E_SHEET_REQUIRED`、`E_LOSS`、`E_CACHE_MISSING`、`E_CONFLICT`、`E_IO`、`E_READ_ONLY`、`E_WRITE_ONLY`、`E_CLOSED`。
 
@@ -235,13 +292,14 @@ with load('input.csv') as wb:
 | `max_input_bytes` | 512 MiB | 原始输入或单张只写工作表的内部暂存字节数 |
 | `max_output_bytes` | 512 MiB | 按目标编码计算，包含 BOM |
 | `max_field_bytes` | 1 MiB | 单字段 UTF-8 字节数 |
-| `max_row_bytes` | 8 MiB | CSV 记录含引号、分隔符、换行；XLSX 读取时计行内文本，新建写出时计行 XML，均按 UTF-8 计算 |
+| `max_row_bytes` | 8 MiB | CSV 记录含引号、分隔符、换行；XLS 计行内文本；XLSX 读取时计行内文本，新建写出时计行 XML，均按 UTF-8 计算 |
 | `max_rows` / `max_columns` | 1,048,576 / 16,384 | 每表行数、每行字段数及最大坐标 |
 | `max_cells` | 10,000,000 | 单表行宽之和，或单次迭代请求的单元格数 |
-| `max_parts` / `max_xml_depth` | 4,096 / 128 | ZIP 条目数及 XML 嵌套深度 |
-| `max_part_bytes` / `max_uncompressed_bytes` | 128 MiB / 512 MiB | 单个 ZIP 部件及总展开大小 |
+| `max_parts` / `max_xml_depth` | 4,096 / 128 | ZIP 条目数、OLE2 流数或 XLS 工作表数；XML 嵌套深度 |
+| `max_part_bytes` / `max_uncompressed_bytes` | 128 MiB / 512 MiB | 单个 ZIP 部件或 OLE2 流及总展开大小；XLS 还检查字符串按引用次数展开后的总量 |
 | `max_image_bytes` / `max_media_bytes` | 16 MiB / 64 MiB | 单图及累计图片字节数 |
 | `max_shared_strings` | 2,000,000 | 共享字符串表条目数 |
+| `max_biff_records` | 12,000,000 | XLS 工作簿流内的记录数（含 CONTINUE） |
 
 所有配额是正整数。标准库 `csv.field_size_limit()` 是进程级设置，2.7 按字节、3.x 按字符计。首次加载 CSV 引擎时若仍为 CPython 默认 131,072，统一调至 1,048,576；已有其他自定义值则沿用。实际字段同时受解析器与工作簿配额限制。输入拒绝 NUL、常见二进制签名和明显的二进制控制字节序列。
 

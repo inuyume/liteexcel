@@ -187,11 +187,6 @@ class CsvTests(Files):
             path = os.path.join(FIXTURES, name)
             with self.fails('E_FORMAT'):
                 load(io.BytesIO(contents(path)), format='csv', errors='ignore')
-            if name.endswith('.xls'):
-                with self.fails('E_UNSUPPORTED'):
-                    load(path)
-                with self.fails('E_UNSUPPORTED'):
-                    Workbook().save(os.path.join(self.directory, name), strict=False)
         self.assertEqual(os.listdir(self.directory), [])
 
     def test_limits_count_logical_records_and_utf8_bytes(self):

@@ -20,6 +20,7 @@ def capabilities():
         except ImportError:
             missing.append(name)
     engines = [] if 'csv' in missing else ['csv']
+    engines.append('xls')
     if not set(missing) - {'csv'}:
         engines.append('xlsx')
     return dict(python=sys.version.split()[0], engines=engines, missing_modules=missing)
@@ -27,6 +28,9 @@ def capabilities():
 
 def _engine(fmt):
     try:
+        if fmt == 'xls':
+            from .engines import xls
+            return xls
         if fmt == 'xlsx':
             from .engines import xlsx
             return xlsx
@@ -56,8 +60,8 @@ def load(source, format=None, read_only=False, preserve=True, limits=None, **opt
         fmt = detect(book._source, hint, format)
         book._source_format = fmt
         engine = _engine(fmt)
-        if fmt == 'xlsx':
-            check(not opts, 'E_FORMAT', '存在未知的 XLSX 读取参数。')
+        if fmt != 'csv':
+            check(not opts, 'E_FORMAT', '存在未知的 Excel 读取参数。')
             options = None
         else:
             options = engine.Options(opts, reading=True)
@@ -106,8 +110,8 @@ def _prepare(book, target, format=None, mode=None, strict=True, overwrite=False,
                                                        book.limits.max_output_bytes))
         engine = _engine(plan.format)
         plan.capabilities = engine.capabilities()
-        if plan.format == 'xlsx':
-            check(sheet is None and projection is None and not opts, 'E_FORMAT', '存在未知的 XLSX 保存参数。')
+        if plan.format != 'csv':
+            check(sheet is None and projection is None and not opts, 'E_FORMAT', '存在未知的 Excel 保存参数。')
             archive = engine.prepare(book, plan, strict)
             try:
                 _current(book, plan.revision, verify_content=False)
@@ -128,7 +132,7 @@ def _prepare(book, target, format=None, mode=None, strict=True, overwrite=False,
                      'dimensions': len(ws.row_dimensions.data) + len(ws.column_dimensions.data)}
         if book._package and book._package.protected:
             resources['template_parts'] = len(book._package.protected)
-        if book._source_format == 'xlsx' or any(resources.values()):
+        if book._source_format in ('xls', 'xlsx') or any(resources.values()):
             check(projection == 'values', 'E_LOSS', '导出 CSV 需要 projection="values" 授权文本投影。')
             for name, count in resources.items():
                 if count:
@@ -158,7 +162,7 @@ def _prepare(book, target, format=None, mode=None, strict=True, overwrite=False,
 
 def plan_save(book, target, **opts):
     plan, prepared = _prepare(book, target, **opts)
-    if prepared and plan.format == 'xlsx':
+    if prepared and plan.format != 'csv':
         prepared[2].close()
     return plan
 
@@ -173,7 +177,7 @@ def save(book, target, **opts):
     engine = _engine(plan.format)
 
     def write(handle):
-        if plan.format == 'xlsx':
+        if plan.format != 'csv':
             if dest.path is None:
                 # A caller-owned stream cannot roll back after the first write.
                 engine.validate(None, book, options)
@@ -204,7 +208,7 @@ def save(book, target, **opts):
         error.plan = plan
         raise error
     finally:
-        if plan.format == 'xlsx':
+        if plan.format != 'csv':
             options.close()
     return SaveReport(plan)
 

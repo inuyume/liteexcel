@@ -2,7 +2,8 @@
 from __future__ import absolute_import, division, print_function, unicode_literals
 
 from .reader import read
-from .writer import prepare, write, validate
+from ..excel import write
+from .writer import prepare, validate
 
 
 def capabilities():

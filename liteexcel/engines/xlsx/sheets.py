@@ -6,10 +6,11 @@ from xml.etree import ElementTree as ET
 
 from ...compat import text_type, utf16_length, integer_types
 from ...core.coordinates import coordinate, parse_cell
-from ...core.dates import to_serial, date_format, date_kind, parse_iso, ExcelLeapDay
+from ...core.dates import to_serial, date_format, date_kind, ExcelLeapDay
 from ...core.layout import shifted_index
-from ...core.values import Formula, ErrorValue, field_text, kind
+from ...core.values import Formula, field_text, kind
 from ...errors import LiteExcelError, check
+from ..excel import iter_sheet_rows
 from .xmlio import S, R, MAIN, REL, XML, ordered, number, serialize, encode_text
 
 ORDER = [S + name for name in (
@@ -20,40 +21,6 @@ ORDER = [S + name for name in (
     'colBreaks', 'customProperties', 'cellWatches', 'ignoredErrors', 'smartTags', 'drawing',
     'legacyDrawing', 'legacyDrawingHF', 'picture', 'oleObjects', 'controls', 'webPublishItems',
     'tableParts', 'extLst')]
-
-
-def _unpack(field):
-    name, text = field
-    if name == 'blank':
-        return None
-    if name == 'boolean':
-        return text == 'TRUE'
-    if name == 'error':
-        return ErrorValue(text)
-    if name == 'formula':
-        return Formula(text)
-    if name == 'number':
-        return float(text) if any(ch in text for ch in '.Ee') else int(text)
-    if name == 'date':
-        if text.startswith('1900-02-29'):
-            return ExcelLeapDay(60 + (to_serial(parse_iso(text[11:]), 1900) if len(text) > 10 else 0))
-        return parse_iso(text)
-    return text
-
-
-def _rows(sheet):
-    if sheet._spool is not None:
-        for row, fields in enumerate(sheet._spool, 1):
-            yield row, {c: _unpack(field) for c, field in enumerate(fields, 1)}, {}
-    elif sheet._stream_rows is not None:
-        for row, values in enumerate(sheet._stream_rows(), 1):
-            yield row, {c: value for c, value in enumerate(values, 1) if value is not None}, getattr(values, 'styles', {})
-    else:
-        by_row = {}
-        for (row, col), index in sheet._styles.items():
-            by_row.setdefault(row, {})[col] = index
-        for row in sorted(set(sheet._widths) | set(sheet.row_dimensions.data) | set(by_row)):
-            yield row, sheet._rows.get(row, {}), by_row.get(row, {})
 
 
 def _type_and_text(value, cached, sheet, point, original):
@@ -197,7 +164,11 @@ def _fresh(output, sheet, path, drawing_id):
     root = ET.Element(S + 'worksheet')
     if sheet.max_row and sheet.max_column:
         ET.SubElement(root, S + 'dimension', ref='A1:' + coordinate(sheet.max_row, sheet.max_column))
-    ET.SubElement(root, S + 'sheetFormatPr', defaultRowHeight='15')
+    props = ET.SubElement(root, S + 'sheetFormatPr', defaultRowHeight='15')
+    defaults = sheet.column_dimensions.defaults
+    if 'width' in defaults:
+        props.set('defaultColWidth', number(defaults['width']))
+    check(not defaults.get('hidden'), 'E_LOSS', '无法在 XLSX 中保留整表默认隐藏列。', sheet=sheet.title)
     ET.SubElement(root, S + 'sheetData')
     _layout(root, sheet, drawing_id, True)
     xml = serialize(root, {'': MAIN, 'r': REL})
@@ -205,7 +176,7 @@ def _fresh(output, sheet, path, drawing_id):
     check(marker, 'E_IO', '无法创建 sheetData。')
     with output.staged(path) as stream:
         stream.write(start + b'<sheetData>')
-        for r, values, styles in _rows(sheet):
+        for r, values, styles in iter_sheet_rows(sheet):
             output.row_counts[sheet.id] = max(r, output.row_counts[sheet.id])
             check(r <= 1048576 and (not values or max(values) <= 16384), 'E_LIMIT', 'XLSX 行列越界。',
                   sheet=sheet.title)

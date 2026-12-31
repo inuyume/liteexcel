@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 from __future__ import absolute_import, division, print_function, unicode_literals
 
-import io
 import os
 import posixpath
 import tempfile
@@ -13,7 +12,7 @@ from ...compat import text_type
 from ...core.model import Workbook
 from ...errors import check
 from ...storage import Source
-from ...storage.transaction import write_all
+from ..excel import copy_stream, verify_output
 from ...styles import StylePool
 from .drawings import write_images
 from .package import CONTENT, RELS_TYPE, TYPES, rels_name, resolve, parsing
@@ -29,17 +28,6 @@ BOOK_ORDER = [S + k for k in ('fileVersion', 'fileSharing', 'workbookPr', 'workb
                               'fileRecoveryPr', 'webPublishObjects', 'extLst')]
 T = '{' + CT + '}'
 P = '{' + PKG + '}'
-
-
-def _copy(source, target, maximum):
-    total = 0
-    while True:
-        block = source.read(65536)
-        if not block:
-            return total
-        total += len(block)
-        check(total <= maximum, 'E_LIMIT', '输出超过字节限额。')
-        write_all(target, block)
 
 
 class Output(object):
@@ -144,7 +132,7 @@ class Output(object):
             path = 'xl/workbook.xml'
             self.relate('', 'officeDocument', path)
             root, ns = ET.Element(S + 'workbook'), {}
-            if book._package and book._package.theme:
+            if book._source_format == 'xlsx' and book._package.theme:
                 theme = 'xl/theme/theme1.xml'
                 self.relate(path, 'theme', theme)
                 self.put(theme, book._package.data(book._package.theme))
@@ -238,7 +226,7 @@ class Output(object):
         if self.source:
             for path in sorted(set(self.source.parts) - self.written - self.removed):
                 with self.source.open(path) as raw, self.staged(self.source.parts[path].filename) as dst:
-                    _copy(raw, dst, self.limits.max_part_bytes)
+                    copy_stream(raw, dst, self.limits.max_part_bytes)
 
     def build(self):
         self._workbook()
@@ -282,7 +270,7 @@ def prepare(book, plan, strict):
     try:
         if source and not book.revision:
             source.file.seek(0)
-            _copy(source.file, archive, book.limits.max_output_bytes)
+            copy_stream(source.file, archive, book.limits.max_output_bytes)
             plan.actions.append('copy')
         else:
             with parsing(), zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
@@ -300,23 +288,9 @@ def prepare(book, plan, strict):
         raise
 
 
-def write(archive, handle, plan):
-    archive.seek(0)
-    return plan.row_count, _copy(archive, handle, plan.byte_count)
-
-
 def validate(path, book, archive):
     limits = book.limits
-    if path is not None:
-        archive.seek(0)
-        with io.open(path, 'rb') as saved:
-            while True:
-                block = archive.read(65536)
-                check(block == saved.read(65536), 'E_CORRUPT', '临时输出与保存计划不一致。')
-                if not block:
-                    break
-    else:
-        archive.seek(0)
+    verify_output(path, archive)
     with Workbook(limits=limits) as check_book:
         check_book._source_format = 'xlsx'
         check_book._read_only = True

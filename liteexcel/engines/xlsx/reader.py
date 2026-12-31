@@ -14,10 +14,11 @@ from ...core.model import Worksheet
 from ...core.values import ErrorValue, Formula
 from ...errors import LiteExcelError, check
 from ...formulas import translate
+from ..excel import StreamRow, validate_merges
 from .drawings import load_images
 from .package import Package, parsing
 from .styles import load_styles
-from .xmlio import S, R, boolean, string_value, decode_text
+from .xmlio import S, R, A, boolean, string_value, decode_text
 
 
 class Strings(object):
@@ -131,10 +132,6 @@ def _dimension(node, field):
     return result
 
 
-class StreamRow(list):
-    pass
-
-
 def _rows(sheet, metadata):
     book = sheet._book
     pkg = book._package
@@ -216,6 +213,11 @@ def _rows(sheet, metadata):
             elif node.tag == S + 'sheetData':
                 check(not has_data, 'E_CORRUPT', '重复的 sheetData。')
                 has_data = True
+            elif metadata and node.tag == S + 'sheetFormatPr' and node.get('defaultColWidth') is not None:
+                width = float(node.get('defaultColWidth'))
+                check(0 <= width <= 255, 'E_CORRUPT', '默认列宽无效。')
+                if width:
+                    sheet.column_dimensions.defaults['width'] = width
             elif metadata and node.tag == S + 'col' and parent.tag == S + 'cols':
                 first, end = int(node.attrib['min']), int(node.attrib['max'])
                 check(1 <= first <= end <= 16384, 'E_CORRUPT', '列范围无效。')
@@ -247,27 +249,10 @@ def _rows(sheet, metadata):
                     S + 'headerFooter'):
                 pkg.protected.add(part)
     if metadata and sheet._merges:
-        _validate_merges(sheet)
+        validate_merges(sheet, 1048576, 16384)
     if not metadata:
         for _ in range_iter(previous + 1, sheet.max_row + 1):
             yield []
-
-
-def _validate_merges(sheet):
-    # A sweep of row start/end events avoids comparing every pair of merges.
-    # Column occupancy fits in at most 16,384 bits, regardless of area height.
-    events = []
-    for region in sheet._merges:
-        check(region.r2 <= 1048576 and region.c2 <= 16384, 'E_LIMIT', '合并区域越界。')
-        events.extend([(region.r1, 1, region), (region.r2 + 1, 0, region)])
-    occupied = 0
-    for _, entering, region in sorted(events):
-        mask = ((1 << (region.c2 - region.c1 + 1)) - 1) << (region.c1 - 1)
-        if entering:
-            check(not occupied & mask, 'E_CORRUPT', '合并范围重叠。', sheet=sheet.title, cell=region.ref)
-            occupied |= mask
-        else:
-            occupied &= ~mask
 
 
 def read(book, source, options, read_only):
@@ -278,6 +263,19 @@ def read(book, source, options, read_only):
         props = root.find(S + 'workbookPr')
         if props is not None and boolean(props.get('date1904', '0')):
             book._date_system = 1904
+        if pkg.theme:
+            theme, _ = pkg.xml(pkg.theme)
+            scheme = theme.find(A + 'themeElements/' + A + 'clrScheme')
+            if scheme is not None:
+                names = ('lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3',
+                         'accent4', 'accent5', 'accent6', 'hlink', 'folHlink')
+                for i, name in enumerate(names):
+                    entry = scheme.find(A + name)
+                    if entry is not None and len(entry):
+                        node = entry[0]
+                        rgb = node.get('val') if node.tag == A + 'srgbClr' else node.get('lastClr')
+                        if rgb and re.match(r'^[a-fA-F0-9]{6}\Z', rgb):
+                            book._theme_colors[i] = rgb.upper()
         if pkg.styles:
             with parsing(pkg.styles):
                 book.styles = load_styles(pkg)

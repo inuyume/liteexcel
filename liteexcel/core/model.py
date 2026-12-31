@@ -28,6 +28,7 @@ class Workbook(object):
         self._dialect = {}
         self.styles = StylePool()
         self._date_system = 1900
+        self._theme_colors = {}
         self._package = None
         self._names = []
         self._structural_risks = set()
@@ -474,7 +475,7 @@ class Worksheet(object):
         if self._spool is not None:
             return iter(self._spool)
         def rows():
-            width = self.max_column if self._book._source_format == 'xlsx' or self._merges else None
+            width = self.max_column if self._book._source_format in ('xls', 'xlsx') or self._merges else None
             if width:
                 self._check_count(width * self.max_row)
             for r, row in enumerate(self._records(), 1):
@@ -491,7 +492,7 @@ class Worksheet(object):
         self._book._check_open()
         check(not self._book.write_only, 'E_WRITE_ONLY', '只写模式不支持读取。')
         self._bounds(min_row, min_col)
-        if max_col is None and self._book._source_format == 'xlsx' and self.max_column >= min_col:
+        if max_col is None and self._book._source_format in ('xls', 'xlsx') and self.max_column >= min_col:
             max_col = self.max_column
         end_row = min_row if max_row is None else max_row
         end_col = min_col if max_col is None else max_col
@@ -588,7 +589,7 @@ class Worksheet(object):
         styles = {move_point(p): v for p, v in self._styles.items() if None not in move_point(p)}
         serials = {move_point(p): v for p, v in self._serials.items() if None not in move_point(p)}
         self._book._apply_references(edits)
-        if self._book._source_format == 'xlsx':
+        if self._book._source_format in ('xls', 'xlsx'):
             self._shifts.append(shift)
             self._edited = {move_point(p) for p in self._edited if None not in move_point(p)}
             self._restyled = {move_point(p) for p in self._restyled if None not in move_point(p)}

@@ -48,6 +48,6 @@ def measure(unique, size, fmt):
 
 if __name__ == '__main__':
     if len(sys.argv) < 2 or sys.argv[1] not in ('repeat', 'unique'):
-        sys.exit('usage: python -m tests.benchmark repeat|unique [rows] [csv|xlsx]')
+        sys.exit('usage: python -m tests.benchmark repeat|unique [rows] [csv|xls|xlsx]')
     measure(sys.argv[1] == 'unique', int(sys.argv[2]) if len(sys.argv) > 2 else 100000,
             sys.argv[3] if len(sys.argv) > 3 else 'csv')

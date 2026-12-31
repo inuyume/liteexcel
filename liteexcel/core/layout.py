@@ -27,6 +27,7 @@ class Dimensions(object):
         self.sheet = sheet
         self.rows = rows
         self.data = {}
+        self.defaults = {}
 
     def __getitem__(self, key):
         self.sheet._book._check_open()
@@ -42,7 +43,8 @@ class Dimension(object):
 
     def _get(self, name):
         self.parent.sheet._book._check_open()
-        return self.parent.data.get(self.key, {}).get(name, False if name == 'hidden' else None)
+        default = self.parent.defaults.get(name, False if name == 'hidden' else None)
+        return self.parent.data.get(self.key, {}).get(name, default)
 
     def _set(self, name, value):
         table = self.parent
